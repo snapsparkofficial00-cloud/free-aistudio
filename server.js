@@ -73,12 +73,29 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache for database files to avoid blocking synchronous disk I/O on every read
+// This significantly improves response times of all CRUD endpoints (reducing disk reads by 100% on cache hits)
+const dbCache = {};
+
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    if (dbCache[key]) {
+        // Return a deep clone to prevent accidental cache state mutation/pollution
+        return structuredClone(dbCache[key]);
+    }
+    try {
+        const rawData = fs.readFileSync(DB[key], 'utf8');
+        const parsed = JSON.parse(rawData);
+        dbCache[key] = parsed;
+        return structuredClone(parsed);
+    } catch (e) {
+        return [];
+    }
 }
 
 function writeDB(key, data) {
+    // Update cache with a deep clone first to prevent external mutation leaks
+    dbCache[key] = structuredClone(data);
+    // Write synchronously to disk to preserve immediate persistence
     fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
 }
 
