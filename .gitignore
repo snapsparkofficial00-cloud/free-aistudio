@@ -1,0 +1,9 @@
+node_modules/
+*.log
+edge-tts-wrapper.js
+gemini-image.js
+video-assembler.js
+error-agent.js
+zingroll.js
+pnpm-lock.yaml
+benchmark.js
