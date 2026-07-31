@@ -1,0 +1,11 @@
+node_modules/
+uploads/
+data/
+*.log
+
+# Stubs for local testing
+edge-tts-wrapper.js
+gemini-image.js
+video-assembler.js
+error-agent.js
+zingroll.js
