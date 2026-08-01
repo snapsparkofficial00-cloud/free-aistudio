@@ -73,13 +73,75 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache for database files to avoid blocking synchronous disk I/O on every read
+// This significantly improves response times of all CRUD endpoints (reducing disk reads by 100% on cache hits)
+const dbCache = {};
+
+// Background writing serialization/coalescing state per file key
+const dbWriteQueues = {};
+
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    if (dbCache[key]) {
+        // Return a deep clone to prevent accidental cache state mutation/pollution
+        return structuredClone(dbCache[key]);
+    }
+    try {
+        const rawData = fs.readFileSync(DB[key], 'utf8');
+        const parsed = JSON.parse(rawData);
+        dbCache[key] = parsed;
+        return structuredClone(parsed);
+    } catch (e) {
+        return [];
+    }
 }
 
+/**
+ * Writes data to the local database file asynchronously and sequentially.
+ * This prevents blocking the Node.js event loop with synchronous file writes (fs.writeFileSync).
+ * Uses a coalescing/throttled queue design so that when multiple rapid writes are triggered,
+ * only the most recent state is persisted to disk, significantly reducing disk I/O.
+ */
 function writeDB(key, data) {
-    fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+    // Update cache synchronously with a deep clone to ensure immediate read consistency
+    dbCache[key] = structuredClone(data);
+
+    if (!dbWriteQueues[key]) {
+        dbWriteQueues[key] = {
+            isWriting: false,
+            hasPending: false
+        };
+    }
+
+    const state = dbWriteQueues[key];
+
+    // If a write operation is currently in progress, mark that we have a pending request.
+    // The active write operation, upon finishing, will pick up the absolute latest dbCache[key]
+    // state and perform exactly one more write, discarding intermediate, stale writes.
+    if (state.isWriting) {
+        state.hasPending = true;
+        return;
+    }
+
+    const performWrite = async () => {
+        state.isWriting = true;
+        state.hasPending = false;
+
+        try {
+            // Write the latest cached state asynchronously to avoid blocking the event loop
+            const dataToSave = JSON.stringify(dbCache[key], null, 2);
+            await fs.promises.writeFile(DB[key], dataToSave, 'utf8');
+        } catch (err) {
+            console.error(`[DB Write Error] Failed to write key "${key}":`, err);
+        } finally {
+            state.isWriting = false;
+            // If another write came in while we were writing, trigger it sequentially
+            if (state.hasPending) {
+                performWrite();
+            }
+        }
+    };
+
+    performWrite();
 }
 
 // ===== API STATUS TRACKING =====
