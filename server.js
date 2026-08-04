@@ -73,13 +73,75 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache for database files to avoid blocking synchronous disk I/O on every read
+// This significantly improves response times of all CRUD endpoints (reducing disk reads by 100% on cache hits)
+const dbCache = {};
+
+// Background writing serialization/coalescing state per file key
+const dbWriteQueues = {};
+
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    if (dbCache[key]) {
+        // Return a deep clone to prevent accidental cache state mutation/pollution
+        return structuredClone(dbCache[key]);
+    }
+    try {
+        const rawData = fs.readFileSync(DB[key], 'utf8');
+        const parsed = JSON.parse(rawData);
+        dbCache[key] = parsed;
+        return structuredClone(parsed);
+    } catch (e) {
+        return [];
+    }
 }
 
+/**
+ * Writes data to the local database file asynchronously and sequentially.
+ * This prevents blocking the Node.js event loop with synchronous file writes (fs.writeFileSync).
+ * Uses a coalescing/throttled queue design so that when multiple rapid writes are triggered,
+ * only the most recent state is persisted to disk, significantly reducing disk I/O.
+ */
 function writeDB(key, data) {
-    fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+    // Update cache synchronously with a deep clone to ensure immediate read consistency
+    dbCache[key] = structuredClone(data);
+
+    if (!dbWriteQueues[key]) {
+        dbWriteQueues[key] = {
+            isWriting: false,
+            hasPending: false
+        };
+    }
+
+    const state = dbWriteQueues[key];
+
+    // If a write operation is currently in progress, mark that we have a pending request.
+    // The active write operation, upon finishing, will pick up the absolute latest dbCache[key]
+    // state and perform exactly one more write, discarding intermediate, stale writes.
+    if (state.isWriting) {
+        state.hasPending = true;
+        return;
+    }
+
+    const performWrite = async () => {
+        state.isWriting = true;
+        state.hasPending = false;
+
+        try {
+            // Write the latest cached state asynchronously to avoid blocking the event loop
+            const dataToSave = JSON.stringify(dbCache[key], null, 2);
+            await fs.promises.writeFile(DB[key], dataToSave, 'utf8');
+        } catch (err) {
+            console.error(`[DB Write Error] Failed to write key "${key}":`, err);
+        } finally {
+            state.isWriting = false;
+            // If another write came in while we were writing, trigger it sequentially
+            if (state.hasPending) {
+                performWrite();
+            }
+        }
+    };
+
+    performWrite();
 }
 
 // ===== API STATUS TRACKING =====
@@ -175,15 +237,23 @@ app.get('/api/agents/status', (req, res) => {
         { id: 'comment_guard', name: 'Comment Guard', status: 'idle', lastRun: null, tasksCompleted: 0 }
     ];
 
+    // Create an O(1) agent lookup map to avoid O(M * N) nested search complexity inside the loop
+    const activeAgentsMap = {};
+    for (let i = 0; i < activeAgents.length; i++) {
+        activeAgentsMap[activeAgents[i].id] = activeAgents[i];
+    }
+
     // Update with actual activity
-    agents.slice(0, 50).forEach(activity => {
-        const agent = activeAgents.find(a => a.id === activity.agentType);
+    const activitySlice = agents.slice(0, 50);
+    for (let i = 0; i < activitySlice.length; i++) {
+        const activity = activitySlice[i];
+        const agent = activeAgentsMap[activity.agentType];
         if (agent) {
             agent.status = activity.status;
             agent.lastRun = activity.startedAt;
             agent.tasksCompleted++;
         }
-    });
+    }
 
     res.json({
         success: true,
@@ -667,6 +737,22 @@ app.post('/api/comments/monitor', async (req, res) => {
             }
         }
 
+        // Compute sentiment counts in a single efficient O(N) pass, avoiding 6 sequential array filters
+        let positiveCount = 0;
+        let negativeCount = 0;
+        let neutralCount = 0;
+
+        for (let i = 0; i < comments.length; i++) {
+            const sentiment = comments[i].sentiment;
+            if (sentiment === 'positive') {
+                positiveCount++;
+            } else if (sentiment === 'negative') {
+                negativeCount++;
+            } else {
+                neutralCount++;
+            }
+        }
+
         // Save monitoring data
         const commentsDB = readDB('comments');
         commentsDB.unshift({
@@ -675,9 +761,9 @@ app.post('/api/comments/monitor', async (req, res) => {
             channelId,
             comments,
             totalComments: comments.length,
-            positiveCount: comments.filter(c => c.sentiment === 'positive').length,
-            negativeCount: comments.filter(c => c.sentiment === 'negative').length,
-            neutralCount: comments.filter(c => c.sentiment === 'neutral').length,
+            positiveCount,
+            negativeCount,
+            neutralCount,
             monitoredAt: new Date().toISOString()
         });
         writeDB('comments', commentsDB.slice(0, 50));
@@ -688,9 +774,9 @@ app.post('/api/comments/monitor', async (req, res) => {
             comments: comments.slice(0, 20),
             stats: {
                 total: comments.length,
-                positive: comments.filter(c => c.sentiment === 'positive').length,
-                negative: comments.filter(c => c.sentiment === 'negative').length,
-                neutral: comments.filter(c => c.sentiment === 'neutral').length
+                positive: positiveCount,
+                negative: negativeCount,
+                neutral: neutralCount
             }
         });
 
@@ -699,13 +785,26 @@ app.post('/api/comments/monitor', async (req, res) => {
     }
 });
 
-function analyzeSentiment(text) {
-    const positiveWords = ['good', 'great', 'amazing', 'excellent', 'love', 'best', 'awesome', 'fantastic', 'nice', 'perfect'];
-    const negativeWords = ['bad', 'terrible', 'awful', 'hate', 'worst', 'suck', 'boring', 'disappointing', 'poor', 'waste'];
+// Extract static word lists to module-scoped constants to prevent redundant allocation and garbage collection overhead on every function invocation
+const SENTIMENT_POSITIVE_WORDS = ['good', 'great', 'amazing', 'excellent', 'love', 'best', 'awesome', 'fantastic', 'nice', 'perfect'];
+const SENTIMENT_NEGATIVE_WORDS = ['bad', 'terrible', 'awful', 'hate', 'worst', 'suck', 'boring', 'disappointing', 'poor', 'waste'];
 
+function analyzeSentiment(text) {
     const lowerText = text.toLowerCase();
-    let posScore = positiveWords.filter(w => lowerText.includes(w)).length;
-    let negScore = negativeWords.filter(w => lowerText.includes(w)).length;
+    let posScore = 0;
+    let negScore = 0;
+
+    for (let i = 0; i < SENTIMENT_POSITIVE_WORDS.length; i++) {
+        if (lowerText.includes(SENTIMENT_POSITIVE_WORDS[i])) {
+            posScore++;
+        }
+    }
+
+    for (let i = 0; i < SENTIMENT_NEGATIVE_WORDS.length; i++) {
+        if (lowerText.includes(SENTIMENT_NEGATIVE_WORDS[i])) {
+            negScore++;
+        }
+    }
 
     if (posScore > negScore) return 'positive';
     if (negScore > posScore) return 'negative';
@@ -779,10 +878,12 @@ app.post('/api/generate-viral-package', async (req, res) => {
     }
 });
 
+// Hoist static list to prevent garbage collection pressure and allocation overhead on every function call
+const VIRAL_POWER_WORDS = ['SHOCKING', 'INSANE', 'UNBELIEVABLE', 'SECRET', 'MIND-BLOWING', 'EXPOSED', 'REVEALED'];
+
 async function generateViralSEO(topic, platform) {
     // ALWAYS generate content - never return empty
-    const powerWords = ['SHOCKING', 'INSANE', 'UNBELIEVABLE', 'SECRET', 'MIND-BLOWING', 'EXPOSED', 'REVEALED'];
-    const randomPower = powerWords[Math.floor(Math.random() * powerWords.length)];
+    const randomPower = VIRAL_POWER_WORDS[Math.floor(Math.random() * VIRAL_POWER_WORDS.length)];
 
     const baseResult = {
         titles: [
@@ -1109,21 +1210,32 @@ app.post('/api/assemble-video', async (req, res) => {
             throw new Error('FRAME_GENERATION_FAILED: No frames generated after retries');
         }
 
-        // Validate frames
-        const validFrames = frameResult.frames.filter(f => {
+        // Validate frames asynchronously and concurrently, only reading the first 4 bytes of each file
+        // to avoid blocking the event loop or loading massive image files completely into memory.
+        const framePromises = frameResult.frames.map(async (f) => {
             const filepath = f.filepath || f;
-            if (!fs.existsSync(filepath)) {
-                console.log(`[Pipeline] Frame ${f.index} missing: ${filepath}`);
-                return false;
-            }
             try {
-                const buf = fs.readFileSync(filepath);
-                const magic = buf.toString('hex', 0, 4).toLowerCase();
-                const isImg = magic.startsWith('8950') || magic.startsWith('ffd8') || magic.startsWith('5249') || magic.startsWith('4749');
-                if (!isImg) console.log(`[Pipeline] Frame ${f.index} invalid format: ${magic}`);
-                return isImg;
-            } catch(e) { return false; }
+                const handle = await fs.promises.open(filepath, 'r');
+                try {
+                    const { buffer } = await handle.read(Buffer.alloc(4), 0, 4, 0);
+                    const magic = buffer.toString('hex', 0, 4).toLowerCase();
+                    const isImg = magic.startsWith('8950') || magic.startsWith('ffd8') || magic.startsWith('5249') || magic.startsWith('4749');
+                    if (!isImg) {
+                        console.log(`[Pipeline] Frame ${f.index} invalid format: ${magic}`);
+                        return null;
+                    }
+                    return f;
+                } finally {
+                    await handle.close();
+                }
+            } catch (e) {
+                console.log(`[Pipeline] Frame ${f.index} missing or unreadable: ${filepath}`);
+                return null;
+            }
         });
+
+        const validatedFrames = await Promise.all(framePromises);
+        const validFrames = validatedFrames.filter(Boolean);
 
         if (validFrames.length === 0) throw new Error('FRAME_VALIDATION_FAILED: All frames invalid');
         if (validFrames.length < frameResult.frames.length) {
