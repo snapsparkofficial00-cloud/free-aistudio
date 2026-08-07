@@ -73,14 +73,65 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache for DB reads/writes optimization
+const dbCache = {};
+const pendingWrites = {};
+
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    // If key is cached, return a deep clone of the cached data immediately
+    if (dbCache[key] !== undefined) {
+        return structuredClone(dbCache[key]);
+    }
+    try {
+        const raw = fs.readFileSync(DB[key], 'utf8');
+        const data = JSON.parse(raw);
+        dbCache[key] = data;
+        return structuredClone(data);
+    } catch {
+        dbCache[key] = [];
+        return [];
+    }
+}
+
+function flushPendingWrite(key) {
+    if (pendingWrites[key]) {
+        clearTimeout(pendingWrites[key]);
+        delete pendingWrites[key];
+    }
+    try {
+        const content = JSON.stringify(dbCache[key], null, 2);
+        fs.writeFileSync(DB[key], content, 'utf8');
+    } catch (err) {
+        console.error(`[DB Error] Coalesced write serialization/write failed for key "${key}":`, err.message);
+    }
 }
 
 function writeDB(key, data) {
-    fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+    // Update cache immediately to ensure subsequent reads get the latest state
+    dbCache[key] = structuredClone(data);
+
+    // Coalescing write queue: debounce physical disk writes
+    if (!pendingWrites[key]) {
+        pendingWrites[key] = setTimeout(() => {
+            flushPendingWrite(key);
+        }, 100); // 100ms coalesce/debounce window to minimize physical disk I/O under rapid sequential updates
+    }
 }
+
+function flushAllDB() {
+    Object.keys(pendingWrites).forEach(key => {
+        flushPendingWrite(key);
+    });
+}
+
+// Ensure all pending cache writes are flushed before process exit to prevent data loss
+process.on('exit', flushAllDB);
+['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(signal => {
+    process.on(signal, () => {
+        flushAllDB();
+        process.exit(0);
+    });
+});
 
 // ===== API STATUS TRACKING =====
 let apiStats = {
