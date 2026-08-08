@@ -73,14 +73,85 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache for fast, non-blocking DB operations
+const dbCache = {};
+// Track dirty keys that have pending writes
+const dirtyKeys = new Set();
+// Track pending timeout identifiers for coalescing writes
+const writeTimeouts = {};
+
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    try {
+        if (dbCache[key] !== undefined) {
+            return structuredClone(dbCache[key]);
+        }
+        if (fs.existsSync(DB[key])) {
+            const fileData = fs.readFileSync(DB[key], 'utf8');
+            dbCache[key] = JSON.parse(fileData);
+        } else {
+            dbCache[key] = [];
+        }
+        return structuredClone(dbCache[key]);
+    } catch {
+        dbCache[key] = [];
+        return [];
+    }
 }
 
 function writeDB(key, data) {
-    fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+    // Deep clone data to save in our cache so that external modifications don't corrupt the cache
+    dbCache[key] = structuredClone(data);
+    dirtyKeys.add(key);
+
+    // Coalesce / debounce writes to prevent rapid redundant disk I/O
+    if (writeTimeouts[key]) {
+        clearTimeout(writeTimeouts[key]);
+    }
+
+    writeTimeouts[key] = setTimeout(async () => {
+        delete writeTimeouts[key];
+        if (!dirtyKeys.has(key)) return;
+        try {
+            const dataToSave = dbCache[key];
+            await fs.promises.writeFile(DB[key], JSON.stringify(dataToSave, null, 2), 'utf8');
+            dirtyKeys.delete(key);
+        } catch (err) {
+            console.error(`[DB Cache] Async write failed for key "${key}":`, err.message);
+        }
+    }, 100); // 100ms debounce / coalescing window
 }
+
+// Synchronous flush all function for process exit
+function flushAllSync() {
+    for (const key of dirtyKeys) {
+        try {
+            if (writeTimeouts[key]) {
+                clearTimeout(writeTimeouts[key]);
+                delete writeTimeouts[key];
+            }
+            const dataToSave = dbCache[key];
+            if (dataToSave !== undefined) {
+                fs.writeFileSync(DB[key], JSON.stringify(dataToSave, null, 2), 'utf8');
+            }
+        } catch (err) {
+            console.error(`[DB Cache] Synchronous flush failed for key "${key}":`, err.message);
+        }
+    }
+    dirtyKeys.clear();
+}
+
+// Register process exit listeners for clean shutdown and persistence
+process.on('exit', () => {
+    flushAllSync();
+});
+
+['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(signal => {
+    process.on(signal, () => {
+        console.log(`[DB Cache] Received ${signal}, flushing memory cache synchronously...`);
+        flushAllSync();
+        process.exit(0);
+    });
+});
 
 // ===== API STATUS TRACKING =====
 let apiStats = {
