@@ -73,14 +73,92 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache to eliminate disk reads
+const dbCache = {};
+// Set of database keys with pending unsaved writes
+const pendingWrites = new Set();
+// Timeout identifier for the background write coalescing queue
+let writeTimeout = null;
+
+/**
+ * Reads database records, optimizing via in-memory cache and structuredClone.
+ */
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    if (!DB[key]) return [];
+    if (dbCache[key] === undefined) {
+        try {
+            dbCache[key] = JSON.parse(fs.readFileSync(DB[key], 'utf8'));
+        } catch (err) {
+            dbCache[key] = [];
+        }
+    }
+    return structuredClone(dbCache[key]);
 }
 
+/**
+ * Writes database records, updating cache immediately and queueing non-blocking async disk writes.
+ */
 function writeDB(key, data) {
-    fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+    dbCache[key] = structuredClone(data);
+    pendingWrites.add(key);
+    if (!writeTimeout) {
+        // Coalesce writes over a 100ms window to minimize disk I/O on rapid updates
+        writeTimeout = setTimeout(flushWritesAsync, 100);
+    }
 }
+
+/**
+ * Background non-blocking worker that writes queued modifications asynchronously.
+ */
+async function flushWritesAsync() {
+    writeTimeout = null;
+    const keysToProcess = Array.from(pendingWrites);
+    pendingWrites.clear();
+
+    for (const key of keysToProcess) {
+        const data = dbCache[key];
+        if (data !== undefined && DB[key]) {
+            try {
+                await fs.promises.writeFile(DB[key], JSON.stringify(data, null, 2));
+            } catch (err) {
+                console.error(`[DB Cache] Async write failed for ${key}:`, err);
+            }
+        }
+    }
+}
+
+/**
+ * Synchronous backup flush to prevent data loss on process exit or termination signals.
+ */
+function flushWritesSync() {
+    if (writeTimeout) {
+        clearTimeout(writeTimeout);
+        writeTimeout = null;
+    }
+    for (const key of pendingWrites) {
+        const data = dbCache[key];
+        if (data !== undefined && DB[key]) {
+            try {
+                fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+            } catch (err) {
+                console.error(`[DB Cache] Synchronous flush failed for ${key}:`, err);
+            }
+        }
+    }
+    pendingWrites.clear();
+}
+
+// Ensure database is completely flushed synchronously on exit and standard signals
+process.on('exit', flushWritesSync);
+process.on('beforeExit', flushWritesSync);
+
+['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(signal => {
+    process.on(signal, () => {
+        console.log(`[DB Cache] Received ${signal}, flushing pending writes and exiting...`);
+        flushWritesSync();
+        process.exit(0);
+    });
+});
 
 // ===== API STATUS TRACKING =====
 let apiStats = {
