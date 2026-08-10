@@ -73,14 +73,63 @@ Object.values(DB).forEach(file => {
     if (!fs.existsSync(file)) fs.writeFileSync(file, '[]');
 });
 
+// In-memory cache for DB reads
+const dbCache = {};
+
+// Queue of pending writes: key -> data
+const writeQueue = new Map();
+let writeTimer = null;
+
 function readDB(key) {
-    try { return JSON.parse(fs.readFileSync(DB[key], 'utf8')); }
-    catch { return []; }
+    if (dbCache[key] !== undefined) {
+        return structuredClone(dbCache[key]);
+    }
+    try {
+        const data = JSON.parse(fs.readFileSync(DB[key], 'utf8'));
+        dbCache[key] = data;
+        return structuredClone(data);
+    } catch {
+        dbCache[key] = [];
+        return [];
+    }
 }
 
 function writeDB(key, data) {
-    fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+    // Update local cache immediately so subsequent reads are consistent
+    dbCache[key] = structuredClone(data);
+
+    // Add to write queue (coalescing)
+    writeQueue.set(key, data);
+
+    // Coalescing background queue with 100ms delay
+    if (!writeTimer) {
+        writeTimer = setTimeout(flushWriteQueue, 100);
+    }
 }
+
+function flushWriteQueue() {
+    if (writeTimer) {
+        clearTimeout(writeTimer);
+        writeTimer = null;
+    }
+    for (const [key, data] of writeQueue.entries()) {
+        try {
+            fs.writeFileSync(DB[key], JSON.stringify(data, null, 2));
+        } catch (err) {
+            console.error(`[DB Error] Failed to write key ${key}:`, err.message);
+        }
+    }
+    writeQueue.clear();
+}
+
+// Ensure flush on exit signals
+['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(signal => {
+    process.on(signal, () => {
+        console.log(`[System] Received ${signal}. Flushing database changes...`);
+        flushWriteQueue();
+        process.exit(0);
+    });
+});
 
 // ===== API STATUS TRACKING =====
 let apiStats = {
